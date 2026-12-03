@@ -1,0 +1,355 @@
+# =============================================================================
+# RSC Esports — full local stack in Docker (website + self-hosted Supabase)
+#
+#   docker compose up --build            → site http://localhost:3000
+#                                          Supabase API http://localhost:8000
+#   docker compose --profile studio up   → + Supabase Studio http://localhost:3001
+#   npm run docker:test                  → fresh stack + Playwright E2E suite
+#   docker compose down -v               → stop and wipe all data
+#
+# FOR LOCAL TESTING ONLY. The JWT secret and API keys below are Supabase's
+# public demo values, and the seeded accounts use a shared password. Never
+# expose this stack to the internet or reuse these secrets.
+#
+# Ports are published on this machine only (127.0.0.1). BIND_ADDRESS=0.0.0.0 opens
+# them to your network — including the admin/admin Owner login and the demo keys.
+#
+# Every setting can be overridden with an environment variable or a `.env`
+# file next to this file (see .env.example, "Docker Compose" section).
+# =============================================================================
+
+name: rsc-esports
+
+x-demo-secrets:
+  jwt-secret: &jwt-secret ${JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}
+  anon-key: &anon-key ${ANON_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0}
+  service-key: &service-key ${SERVICE_ROLE_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU}
+  db-password: &db-password ${POSTGRES_PASSWORD:-postgres}
+  livekit-key: &livekit-key ${LIVEKIT_API_KEY:-devkey}
+  livekit-secret: &livekit-secret ${LIVEKIT_API_SECRET:-rsc-local-livekit-demo-secret-not-for-production}
+
+services:
+  # ---------------------------------------------------------------- website
+  web:
+    build:
+      context: .
+      target: runner
+      args:
+        NEXT_PUBLIC_SUPABASE_URL: http://localhost:${KONG_HTTP_PORT:-8000}
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: *anon-key
+        NEXT_PUBLIC_SITE_URL: http://localhost:${WEB_PORT:-3000}
+        # Shows the email/password form on /login for the seeded test accounts.
+        NEXT_PUBLIC_ENABLE_DEV_LOGIN: ${ENABLE_DEV_LOGIN:-true}
+    image: rsc-esports-web:local
+    restart: unless-stopped
+    ports:
+      - ${BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-3000}:3000
+    environment:
+      # Server-side calls go straight to the gateway on the Docker network;
+      # browsers use NEXT_PUBLIC_SUPABASE_URL (localhost).
+      SUPABASE_INTERNAL_URL: http://kong:8000
+      # Voice channels: browsers connect to LIVEKIT_URL; the server uses the internal one.
+      LIVEKIT_URL: ws://localhost:${LIVEKIT_PORT:-7880}
+      LIVEKIT_INTERNAL_URL: http://livekit:7880
+      LIVEKIT_API_KEY: *livekit-key
+      LIVEKIT_API_SECRET: *livekit-secret
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kong:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+
+  # ---------------------------------------------------------------- database
+  db:
+    image: public.ecr.aws/supabase/postgres:17.12.0.002
+    restart: unless-stopped
+    command: ["postgres", "-D", "/etc/postgresql"]
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-54329}:5432
+    environment:
+      POSTGRES_USER: supabase_admin
+      POSTGRES_PASSWORD: *db-password
+      POSTGRES_DB: postgres
+      POSTGRES_HOST: /var/run/postgresql
+      POSTGRES_INITDB_ARGS: --allow-group-access --locale-provider=icu --encoding=UTF-8 --icu-locale=en_US.UTF-8
+      JWT_SECRET: *jwt-secret
+      JWT_EXP: "3600"
+    volumes:
+      - ./docker/db/schema.sql:/etc/postgresql.schema.sql:ro
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Applies supabase/migrations + supabase/seed.sql, then exits.
+  migrate:
+    image: public.ecr.aws/supabase/postgres:17.12.0.002
+    entrypoint: ["sh", "/docker/migrate.sh"]
+    restart: "no"
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: *db-password
+      SEED: ${SEED:-true}
+    volumes:
+      - ./supabase:/supabase:ro
+      - ./docker/db/migrate.sh:/docker/migrate.sh:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_healthy # auth schema must exist (profiles → auth.users)
+      storage:
+        condition: service_healthy # storage schema must exist (buckets + policies)
+
+  # ---------------------------------------------------------------- Supabase services
+  auth:
+    image: public.ecr.aws/supabase/gotrue:v2.198.0
+    restart: unless-stopped
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: "9999"
+      API_EXTERNAL_URL: http://localhost:${KONG_HTTP_PORT:-8000}/auth/v1
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD:-postgres}@db:5432/postgres
+      GOTRUE_DB_MIGRATIONS_PATH: /usr/local/etc/auth/migrations
+      GOTRUE_SITE_URL: http://localhost:${WEB_PORT:-3000}
+      GOTRUE_URI_ALLOW_LIST: http://localhost:${WEB_PORT:-3000}/auth/callback,http://127.0.0.1:${WEB_PORT:-3000}/auth/callback
+      GOTRUE_DISABLE_SIGNUP: "false"
+      GOTRUE_JWT_SECRET: *jwt-secret
+      GOTRUE_JWT_EXP: "3600"
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_ISSUER: http://localhost:${KONG_HTTP_PORT:-8000}/auth/v1
+      GOTRUE_SECURITY_REFRESH_TOKEN_ROTATION_ENABLED: "true"
+      GOTRUE_SECURITY_REFRESH_TOKEN_REUSE_INTERVAL: "10"
+      GOTRUE_PASSWORD_MIN_LENGTH: "8"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      # Email is enabled only so the seeded test accounts can sign in (no mail is sent).
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      # Discord: register http://localhost:8000/auth/v1/callback as a redirect in the
+      # Discord developer portal, then set DISCORD_CLIENT_ID / DISCORD_SECRET.
+      GOTRUE_EXTERNAL_DISCORD_ENABLED: "true"
+      GOTRUE_EXTERNAL_DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-replace-me}
+      GOTRUE_EXTERNAL_DISCORD_SECRET: ${DISCORD_SECRET:-replace-me}
+      GOTRUE_EXTERNAL_DISCORD_REDIRECT_URI: http://localhost:${KONG_HTTP_PORT:-8000}/auth/v1/callback
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:9999/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  rest:
+    image: public.ecr.aws/supabase/postgrest:v16.6
+    restart: unless-stopped
+    command: ["/bin/postgrest"]
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD:-postgres}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public,graphql_public
+      PGRST_DB_EXTRA_SEARCH_PATH: public,extensions
+      PGRST_DB_MAX_ROWS: "1000"
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: *jwt-secret
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_ADMIN_SERVER_PORT: "3001"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  realtime:
+    image: public.ecr.aws/supabase/realtime:v2.177.1
+    restart: unless-stopped
+    networks:
+      default:
+        # Realtime derives its tenant from the host name; Kong routes to realtime-dev.
+        aliases: [realtime-dev]
+    environment:
+      PORT: "4000"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: supabase_admin
+      DB_PASSWORD: *db-password
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
+      DB_ENC_KEY: supabaserealtime
+      API_JWT_SECRET: *jwt-secret
+      METRICS_JWT_SECRET: *jwt-secret
+      SECRET_KEY_BASE: ${REALTIME_SECRET_KEY_BASE:-UpNVntn3cDxHJpq99YMc1T1AQgQpc8kfYTuRgBiYa15BLrx8etQoXz3gZv1/u2oq}
+      ERL_AFLAGS: -proto_dist inet_tcp
+      DNS_NODES: "''"
+      RLIMIT_NOFILE: "10000"
+      APP_NAME: realtime
+      SEED_SELF_HOST: "true"
+      RUN_JANITOR: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  storage:
+    image: public.ecr.aws/supabase/storage-api:v1.98.8
+    restart: unless-stopped
+    environment:
+      ANON_KEY: *anon-key
+      SERVICE_KEY: *service-key
+      POSTGREST_URL: http://rest:3000
+      AUTH_JWT_SECRET: *jwt-secret
+      PGRST_JWT_SECRET: *jwt-secret
+      DATABASE_URL: postgres://supabase_storage_admin:${POSTGRES_PASSWORD:-postgres}@db:5432/postgres
+      FILE_SIZE_LIMIT: "52428800"
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /mnt
+      TENANT_ID: stub
+      REGION: local
+      STORAGE_S3_REGION: local
+      GLOBAL_S3_BUCKET: stub
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+      IMAGE_TRANSFORMATION_ENABLED: "false"
+    volumes:
+      - storage-data:/mnt
+    depends_on:
+      db:
+        condition: service_healthy
+      rest:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5000/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # API gateway: the single Supabase URL used by browsers and the website.
+  kong:
+    image: public.ecr.aws/supabase/kong:2.8.1
+    restart: unless-stopped
+    ports:
+      - ${BIND_ADDRESS:-127.0.0.1}:${KONG_HTTP_PORT:-8000}:8000
+    entrypoint:
+      - bash
+      - -c
+      - >-
+        sed -e "s|__ANON_KEY__|$${SUPABASE_ANON_KEY}|g" -e "s|__SERVICE_KEY__|$${SUPABASE_SERVICE_KEY}|g"
+        /home/kong/kong.template.yml > /tmp/kong.yml && exec /docker-entrypoint.sh kong docker-start
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /tmp/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_DNS_NOT_FOUND_TTL: "1"
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+      SUPABASE_ANON_KEY: *anon-key
+      SUPABASE_SERVICE_KEY: *service-key
+    volumes:
+      - ./docker/kong/kong.yml:/home/kong/kong.template.yml:ro
+    depends_on:
+      auth:
+        condition: service_healthy
+      storage:
+        condition: service_healthy
+      rest:
+        condition: service_started
+      realtime:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # ---------------------------------------------------------------- voice (LiveKit SFU)
+  # Carries voice-channel audio. Dev mode: one UDP port for media, keys from
+  # LIVEKIT_KEYS. It advertises 127.0.0.1, so only browsers on this machine can
+  # connect; set LIVEKIT_NODE_IP to this machine's LAN address (and
+  # BIND_ADDRESS=0.0.0.0) to test from a phone. Run it alone for `npm run dev`
+  # with: npm run voice:up
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    command: ["--dev", "--bind", "0.0.0.0", "--node-ip", "${LIVEKIT_NODE_IP:-127.0.0.1}"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-rsc-local-livekit-demo-secret-not-for-production}"
+    ports:
+      - ${BIND_ADDRESS:-127.0.0.1}:${LIVEKIT_PORT:-7880}:7880 # signaling + API
+      - ${BIND_ADDRESS:-127.0.0.1}:7881:7881 # media over TCP (fallback)
+      - ${BIND_ADDRESS:-127.0.0.1}:7882:7882/udp # media over UDP
+
+  # ---------------------------------------------------------------- optional: Studio
+  studio:
+    profiles: [studio]
+    image: public.ecr.aws/supabase/studio:2026.11.23-sha-4a73166
+    restart: unless-stopped
+    ports:
+      - ${BIND_ADDRESS:-127.0.0.1}:${STUDIO_PORT:-3001}:3000
+    environment:
+      STUDIO_PG_META_URL: http://meta:8080
+      POSTGRES_PASSWORD: *db-password
+      DEFAULT_ORGANIZATION_NAME: RSC
+      DEFAULT_PROJECT_NAME: RSC Esports (Docker)
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_PUBLIC_URL: http://localhost:${KONG_HTTP_PORT:-8000}
+      SUPABASE_ANON_KEY: *anon-key
+      SUPABASE_SERVICE_KEY: *service-key
+      AUTH_JWT_SECRET: *jwt-secret
+      PGRST_DB_SCHEMAS: public,graphql_public
+      PGRST_DB_EXTRA_SEARCH_PATH: public,extensions
+      PGRST_DB_MAX_ROWS: "1000"
+      NEXT_PUBLIC_ENABLE_LOGS: "false"
+      NEXT_ANALYTICS_BACKEND_PROVIDER: postgres
+      LOGFLARE_URL: http://localhost:4000
+      LOGFLARE_PRIVATE_ACCESS_TOKEN: not-used
+    depends_on:
+      meta:
+        condition: service_started
+      kong:
+        condition: service_healthy
+
+  meta:
+    profiles: [studio]
+    image: public.ecr.aws/supabase/postgres-meta:v1.0.0
+    restart: unless-stopped
+    environment:
+      PG_META_PORT: "8080"
+      PG_META_DB_HOST: db
+      PG_META_DB_PORT: "5432"
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: postgres
+      PG_META_DB_PASSWORD: *db-password
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------- optional: E2E tests
+  e2e:
+    profiles: [test]
+    build:
+      context: .
+      target: e2e
+    image: rsc-esports-e2e:local
+    environment:
+      CI: "1"
+      E2E_BASE_URL: http://web:3000
+      E2E_SKIP_DB_RESET: "1" # `npm run docker:test` starts from a wiped stack instead
+      # The site's browser code calls Supabase at localhost:8000; forward it to the gateway.
+      E2E_SUPABASE_TUNNEL: "8000:kong:8000"
+      NEXT_PUBLIC_SUPABASE_URL: http://kong:8000 # test fixtures only (service role)
+      SUPABASE_SECRET_KEY: *service-key
+    volumes:
+      - ./test-results:/app/test-results
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  db-data:
+  storage-data:

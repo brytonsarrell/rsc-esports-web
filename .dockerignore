@@ -1,0 +1,15 @@
+# Keep the build context small and never bake local secrets into images.
+.git
+node_modules
+.next
+out
+coverage
+test-results
+playwright-report
+supabase/.temp
+supabase/.branches
+.env*
+!.env.example
+*.log
+.DS_Store
+file.md

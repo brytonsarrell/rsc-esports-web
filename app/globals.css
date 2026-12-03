@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+/*
+ * RSC design tokens — style guide §1
+ *   Purple  #6D35A8  accent, CTAs, active states (fills/borders; white text on top ≈ 7.7:1)
+ *   Black   #111018  primary backgrounds, navigation, hero panels
+ *   White   #FFFFFF  main text on dark surfaces
+ *   Silver  #BFC3CC  borders, dividers, secondary emphasis
+ * Purple on near-black is ~2.4:1, so purple is never used for body text.
+ * Text links on dark surfaces use purple-tint (#B48BE0, ≈ 6.9:1).
+ */
+@theme {
+  --color-rsc-purple: #6d35a8;
+  --color-rsc-purple-hover: #7f44c2;
+  --color-rsc-purple-deep: #4a2273;
+  --color-rsc-purple-tint: #b48be0;
+  --color-rsc-black: #111018;
+  --color-rsc-ink: #0b0a10;
+  --color-rsc-surface: #19171f;
+  --color-rsc-raised: #221f2b;
+  --color-rsc-line: #2e2a3a;
+  --color-rsc-silver: #bfc3cc;
+  --color-rsc-muted: #9a9eab;
+  --color-rsc-white: #ffffff;
+  --color-rsc-success: #4ade80;
+  --color-rsc-warning: #fbbf24;
+  --color-rsc-danger: #f87171;
+
+  --font-display: var(--font-barlow-condensed), "Arial Narrow", sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+
+  --container-site: 75rem;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-rsc-black font-sans text-rsc-white antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-display font-bold tracking-wide uppercase;
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  ::selection {
+    @apply bg-rsc-purple text-white;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-rsc-purple-tint;
+  }
+}
+
+@utility clip-corner {
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
+}
+
+@utility clip-corner-lg {
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 22px), calc(100% - 22px) 100%, 0 100%);
+}
+
+@utility text-shadow-hero {
+  text-shadow: 0 2px 24px rgb(0 0 0 / 0.6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
